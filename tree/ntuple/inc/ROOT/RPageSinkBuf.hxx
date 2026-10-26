@@ -168,6 +168,10 @@ public:
    {
       fInnerSink->CommitAttributeSet(attrSetName, attrAnchorInfo);
    }
+
+   std::uint32_t GetColumnProfileId(ROOT::DescriptorId_t physicalColumnId) const override;
+   std::uint32_t EnsureColumnProfile(ROOT::DescriptorId_t physicalColumnId, const ROOT::Internal::RPage &page,
+                                     const ROOT::Internal::RColumnElementBase &element) override;
 }; // RPageSinkBuf
 
 } // namespace Internal

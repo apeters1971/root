@@ -93,6 +93,8 @@ void ROOT::Internal::RPageSinkBuf::CommitSuppressedColumn(DescriptorId_t physica
 void ROOT::Internal::RPageSinkBuf::CommitPage(DescriptorId_t physicalColumnId, const RColumnElementBase &elem,
                                               const RPage &page)
 {
+   std::uint32_t profileId = EnsureColumnProfile(physicalColumnId, page, elem);
+
    // Safety: References are guaranteed to be valid until the element is destroyed. In other words, all buffered page
    // elements are valid until DropBufferedPages().
    auto &zipItem = fBufferedColumns.at(physicalColumnId).BufferPage();
@@ -130,6 +132,7 @@ void ROOT::Internal::RPageSinkBuf::CommitPage(DescriptorId_t physicalColumnId, c
       config.fPage = &page;
       config.fElement = &elem;
       config.fCompressionSettings = GetWriteOptions().GetCompression();
+      config.fCompressionProfileId = profileId;
       config.fWriteChecksum = GetWriteOptions().GetEnablePageChecksums();
       config.fAllowAlias = false;
       config.fBuffer = zipItem.fBuf.get();
@@ -156,7 +159,7 @@ void ROOT::Internal::RPageSinkBuf::CommitPage(DescriptorId_t physicalColumnId, c
    fCounters->fParallelZip.SetValue(1);
    // Thread safety: Each thread works on a distinct zipItem which owns its
    // compression buffer.
-   fTaskScheduler->AddTask([this, &zipItem, &sealedPage, &elem, allocateBuf, shrinkSealedPage] {
+   fTaskScheduler->AddTask([this, &zipItem, &sealedPage, &elem, allocateBuf, shrinkSealedPage, profileId] {
       // The task will consume the uncompressed page. Decrease the atomic counter early so that more work has arrived
       // when we are done.
       fBufferedUncompressed -= zipItem.fPage.GetNBytes();
@@ -166,6 +169,7 @@ void ROOT::Internal::RPageSinkBuf::CommitPage(DescriptorId_t physicalColumnId, c
       config.fPage = &zipItem.fPage;
       config.fElement = &elem;
       config.fCompressionSettings = GetWriteOptions().GetCompression();
+      config.fCompressionProfileId = profileId;
       config.fWriteChecksum = GetWriteOptions().GetEnablePageChecksums();
       // Make sure the page buffer is not aliased so that we can free the uncompressed page.
       config.fAllowAlias = false;
@@ -256,4 +260,16 @@ ROOT::Internal::RNTupleLink ROOT::Internal::RPageSinkBuf::CommitDatasetImpl()
    RPageSink::RSinkGuard g(fInnerSink->GetSinkGuard());
    RNTuplePlainTimer timer(fCounters->fTimeWallCriticalSection, fCounters->fTimeCpuCriticalSection);
    return fInnerSink->CommitDataset();
+}
+
+std::uint32_t ROOT::Internal::RPageSinkBuf::GetColumnProfileId(ROOT::DescriptorId_t physicalColumnId) const
+{
+   return fInnerSink ? fInnerSink->GetColumnProfileId(physicalColumnId) : 0;
+}
+
+std::uint32_t ROOT::Internal::RPageSinkBuf::EnsureColumnProfile(ROOT::DescriptorId_t physicalColumnId,
+                                                               const ROOT::Internal::RPage &page,
+                                                               const ROOT::Internal::RColumnElementBase &element)
+{
+   return fInnerSink ? fInnerSink->EnsureColumnProfile(physicalColumnId, page, element) : 0;
 }
