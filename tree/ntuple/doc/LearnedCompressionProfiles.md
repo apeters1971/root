@@ -325,6 +325,24 @@ if `GetWriteOptions().GetEnableLearnedProfiles()` is true:
      exceeds the estimated per-page model cost by more than a few percent is written as a dynamic Crystal block
      instead (the block kind is per page, so the reader needs no extra information).
 
+### 4.5 The Same Write Option with the OpenZL Codec
+When the Spectra8 codec is OpenZL (`kSpectra8CodecOpenZl`), `SetEnableLearnedProfiles(true)` trains an OpenZL
+compressor per column instead of a Crystal profile. The sample is collected by the same code (steps 1 and 2), and
+the differences all follow from one property: a page coded by a trained OpenZL compressor is an ordinary OpenZL
+frame that decodes without the compressor.
+  - Nothing is written to the descriptor: no `RCompressionContext`, no feature flag, no change for the reader.
+    `RPagePersistentSink` keeps the compressor id per column in `fOpenZlModelIds`.
+  - The training is therefore not tied to the header. A column is trained when its sample is complete, in whatever
+    cluster that happens; `TrainPendingColumnProfiles` does nothing, and a column that never fills its sample keeps
+    using the generic graph.
+  - The compressor is trained on the in-memory page and reads it as little-endian numbers of the column's element
+    width, so only columns whose pages are compressed as they are in memory (`RColumnElementBase::IsMappable()`) are
+    trained. Write with `SetEnableColumnEncoding(false)`; split and other packed columns stay on the generic graph.
+  - `R__Spectra8OpenZlTrainAndRegister` runs the OpenZL `zli` tool as a child process (`SPECTRA8_ZLI` or `PATH`),
+    which takes seconds per column. A failed training is remembered and not repeated; the sink warns once.
+  - `RPageSink::SealPage` passes the id to the zip call of the page (`R__SetSpectra8CallOpenZlModel`). If the
+    compressor cannot code a page, the bridge writes it with the generic graph and the byte filters.
+
 ---
 
 ## 5. Comprehensive Benchmark Results

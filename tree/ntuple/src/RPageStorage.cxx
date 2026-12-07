@@ -14,6 +14,7 @@
 #include <ROOT/RPageStorageFile.hxx>
 #include <ROOT/RColumn.hxx>
 #include <ROOT/RFieldBase.hxx>
+#include <ROOT/RLogger.hxx>
 #include <ROOT/RNTupleAttrUtils.hxx>
 #include <ROOT/RNTupleDescriptor.hxx>
 #include <ROOT/RNTupleMetrics.hxx>
@@ -44,6 +45,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -1325,6 +1327,35 @@ struct Spectra8CallProfileGuard {
    Spectra8CallProfileGuard &operator=(const Spectra8CallProfileGuard &) = delete;
 };
 
+/// Selects the trained OpenZL compressor for the zip calls of this thread and restores the previous one when the
+/// page seal returns. Inactive for id 0.
+struct Spectra8CallOpenZlModelGuard {
+   unsigned fPrevious{0};
+   bool fActive{false};
+   explicit Spectra8CallOpenZlModelGuard(unsigned modelId)
+   {
+      if (modelId == 0)
+         return;
+      fPrevious = R__GetSpectra8CallOpenZlModel();
+      R__SetSpectra8CallOpenZlModel(modelId);
+      fActive = true;
+   }
+   ~Spectra8CallOpenZlModelGuard()
+   {
+      if (fActive)
+         R__SetSpectra8CallOpenZlModel(fPrevious);
+   }
+   Spectra8CallOpenZlModelGuard(const Spectra8CallOpenZlModelGuard &) = delete;
+   Spectra8CallOpenZlModelGuard &operator=(const Spectra8CallOpenZlModelGuard &) = delete;
+};
+
+/// True if the Spectra8 zip calls of this thread go to the OpenZL codec.
+bool Spectra8UsesOpenZl()
+{
+   const int callCodec = R__GetSpectra8CallCodec();
+   return (callCodec >= 0 ? callCodec : R__GetSpectra8Codec()) == kSpectra8CodecOpenZl;
+}
+
 /// Column profile for the profile flavour. Standard Crystal leaves this inactive so
 /// byte filters and the dynamic model stay in use.
 int Spectra8CallProfileForPage(const ROOT::Internal::RColumnElementBase &element, std::uint32_t compressionSettings)
@@ -1362,8 +1393,13 @@ ROOT::Internal::RSealedPage ROOT::Internal::RPageSink::SealPage(const RSealPageC
 
 #ifdef R__HAS_SPECTRA8
    unsigned profileId = config.fCompressionProfileId;
+   // With the OpenZL codec, the id names the column's trained compressor and not a Crystal profile.
+   const unsigned openZlModelId = Spectra8UsesOpenZl() ? profileId : 0;
+   if (openZlModelId != 0)
+      profileId = 0;
    int stdProfile = profileId ? kSpectra8ProfileCustom : Spectra8CallProfileForPage(*config.fElement, config.fCompressionSettings);
    Spectra8CallProfileGuard columnProfile(stdProfile, profileId);
+   Spectra8CallOpenZlModelGuard columnOpenZlModel(openZlModelId);
 #endif
    if ((config.fCompressionSettings != 0) || !config.fElement->IsMappable() || !config.fAllowAlias ||
        config.fWriteChecksum) {
@@ -1894,15 +1930,28 @@ std::uint32_t ROOT::Internal::RPagePersistentSink::EnsureColumnProfile(
    std::lock_guard<std::mutex> lock(*fProfileMutex);
    std::uint32_t profileId = GetColumnProfileId(physicalColumnId);
 #ifdef R__HAS_SPECTRA8
-   if (profileId != 0)
-      return profileId;
-   // The column compression contexts are serialized with the header, which is committed with the first cluster
-   // (TrainPendingColumnProfiles runs just before). A profile trained later would be known to this writer only, so
-   // columns without a profile by then stay on the per-page model.
-   if (fHeaderCommitted)
-      return 0;
-   if (!(GetWriteOptions().GetEnableLearnedProfiles() || R__GetSpectra8Profile() == kSpectra8ProfileCustom))
-      return 0;
+   const bool useOpenZl = Spectra8UsesOpenZl();
+   if (useOpenZl) {
+      // A trained OpenZL compressor is needed by the writer only, so it is not tied to the header: the column is
+      // trained whenever its sample is complete. A Crystal profile in the descriptor does not apply to this codec.
+      profileId = 0;
+      if (auto it = fOpenZlModelIds.find(physicalColumnId); it != fOpenZlModelIds.end())
+         return it->second;
+      // The compressor is trained on the bytes of the in-memory page and codes them as little-endian numbers, so
+      // it is used only where the page is compressed as is. Packed columns stay on the generic graph.
+      if (!GetWriteOptions().GetEnableLearnedProfiles() || !element.IsMappable())
+         return 0;
+   } else {
+      if (profileId != 0)
+         return profileId;
+      // The column compression contexts are serialized with the header, which is committed with the first cluster
+      // (TrainPendingColumnProfiles runs just before). A profile trained later would be known to this writer only,
+      // so columns without a profile by then stay on the per-page model.
+      if (fHeaderCommitted)
+         return 0;
+      if (!(GetWriteOptions().GetEnableLearnedProfiles() || R__GetSpectra8Profile() == kSpectra8ProfileCustom))
+         return 0;
+   }
    const auto algo = ROOT::RCompressionSetting::AlgorithmFromCompressionSettings(GetWriteOptions().GetCompression());
    if (algo != ROOT::RCompressionSetting::EAlgorithm::kSpectra8)
       return 0;
@@ -1938,7 +1987,10 @@ std::uint32_t ROOT::Internal::RPagePersistentSink::EnsureColumnProfile(
    if (sampleSize < minSample)
       return 0;
 
-   profileId = TrainColumnProfile(physicalColumnId, sample, sampleSize, stride);
+   if (useOpenZl)
+      profileId = TrainColumnOpenZlModel(physicalColumnId, sample, sampleSize, stride);
+   else
+      profileId = TrainColumnProfile(physicalColumnId, sample, sampleSize, stride);
    if (auto it = fProfileSamples.find(physicalColumnId); it != fProfileSamples.end()) {
       fProfileSampleBytes -= std::min(fProfileSampleBytes, it->second.size());
       fProfileSamples.erase(it);
@@ -1987,10 +2039,45 @@ std::uint32_t ROOT::Internal::RPagePersistentSink::TrainColumnProfile(ROOT::Desc
 #endif
 }
 
+std::uint32_t ROOT::Internal::RPagePersistentSink::TrainColumnOpenZlModel(ROOT::DescriptorId_t physicalColumnId,
+                                                                          const unsigned char *sample,
+                                                                          std::size_t sampleSize, int width)
+{
+   std::uint32_t modelId = 0;
+#ifdef R__HAS_SPECTRA8
+   // The registry of trained compressors is process-wide and its ids are never stored, so a counter is enough.
+   // The upper half of the id range keeps clear of compressors registered by other code.
+   static std::atomic<std::uint32_t> gNextModelId{0x80000000u};
+   // The trainer takes whole elements only.
+   sampleSize -= sampleSize % static_cast<std::size_t>(width);
+   const std::uint32_t candidateId = gNextModelId.fetch_add(1);
+   if (R__Spectra8OpenZlTrainAndRegister(candidateId, sample, sampleSize, width)) {
+      modelId = candidateId;
+   } else {
+      static std::once_flag gWarned;
+      std::call_once(gWarned, [physicalColumnId] {
+         R__LOG_WARNING(ROOT::Internal::NTupleLog())
+            << "OpenZL training failed for column " << physicalColumnId
+            << "; columns without a trained compressor use the generic OpenZL graph. The training runs the `zli` "
+               "tool, which has to be on PATH or named by the SPECTRA8_ZLI environment variable.";
+      });
+   }
+#else
+   (void)sample;
+   (void)sampleSize;
+   (void)width;
+#endif
+   fOpenZlModelIds[physicalColumnId] = modelId;
+   return modelId;
+}
+
 void ROOT::Internal::RPagePersistentSink::TrainPendingColumnProfiles()
 {
    std::lock_guard<std::mutex> lock(*fProfileMutex);
 #ifdef R__HAS_SPECTRA8
+   // OpenZL compressors are not part of the header, so their samples keep filling after it is committed.
+   if (Spectra8UsesOpenZl())
+      return;
    if (!fHeaderCommitted) {
       const auto &descriptor = fDescriptorBuilder.GetDescriptor();
       for (auto &[columnId, sample] : fProfileSamples) {

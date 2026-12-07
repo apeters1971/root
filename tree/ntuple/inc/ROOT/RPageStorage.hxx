@@ -173,7 +173,8 @@ public:
       /// If false, the output buffer must not point to the input page buffer, which would otherwise be an option
       /// if the page is mappable and should not be compressed
       bool fAllowAlias = false;
-      /// Custom compression profile ID (for learned profiles in Spectra8 / Crystal)
+      /// Custom compression profile ID (for learned profiles in Spectra8 / Crystal). With the Spectra8 OpenZL
+      /// codec, the ID of the column's trained compressor instead.
       std::uint32_t fCompressionProfileId = 0;
       /// Location for sealed output. The memory buffer has to be large enough.
       void *fBuffer = nullptr;
@@ -378,6 +379,10 @@ protected:
    std::unordered_map<ROOT::DescriptorId_t, std::vector<unsigned char>> fProfileSamples;
    /// Sum of the bytes held in fProfileSamples
    std::size_t fProfileSampleBytes = 0;
+   /// Learned profiles with the Spectra8 OpenZL codec: ID of the compressor trained for a physical column, or 0 if
+   /// the training failed (it is not tried again). The compressors live in this process only; nothing is stored in
+   /// the descriptor because OpenZL pages decode without them.
+   std::unordered_map<ROOT::DescriptorId_t, std::uint32_t> fOpenZlModelIds;
 
    /// Default I/O performance counters that get registered in fMetrics
    struct RCounters {
@@ -500,6 +505,11 @@ public:
    /// Requires fProfileMutex to be held and the header to be uncommitted.
    std::uint32_t TrainColumnProfile(ROOT::DescriptorId_t physicalColumnId, const unsigned char *sample,
                                     std::size_t sampleSize, int stride);
+   /// Trains and registers the OpenZL compressor of a column from `sample` (elements of `width` bytes) and records
+   /// the outcome in fOpenZlModelIds; returns the compressor ID (0 if the training failed).
+   /// Requires fProfileMutex to be held. Unlike TrainColumnProfile(), it may run after the header is committed.
+   std::uint32_t TrainColumnOpenZlModel(ROOT::DescriptorId_t physicalColumnId, const unsigned char *sample,
+                                        std::size_t sampleSize, int width);
    /// Trains the columns whose samples are still incomplete on what they have. Called before the header is
    /// committed: the column compression contexts live in the header, so a profile has to exist by then or never.
    void TrainPendingColumnProfiles();

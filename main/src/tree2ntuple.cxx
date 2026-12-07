@@ -33,7 +33,8 @@ enum {
    kSpectra8CodecFlash = 9,
    kSpectra8CodecLaser = 10,
    kSpectra8CodecGrating = 11,
-   kSpectra8CodecCount = 12,
+   kSpectra8CodecOpenZl = 12,
+   kSpectra8CodecCount = 13,
 };
 #define kSpectra8CodecBit(c) (1u << (unsigned)(c))
 #define kSpectra8AutoCodecsRoot \
@@ -146,6 +147,11 @@ Convert a TTree into RNTuple files:
                                  with a decoupled decoder, raced by --auto-codecs all)
   <outputBase>_spectra8_grating.root spectra8 filters + Grating (order-0 integer rANS; has no
                                  levels; not raced by Auto)
+  <outputBase>_spectra8_openzlN.root spectra8 filters + OpenZL generic graph (only if spectra8
+                                 links OpenZL; not raced by Auto)
+  <outputBase>_spectra8_openzl_learnedN.root OpenZL with one compressor trained per column
+                                 (needs the OpenZL `zli` tool on PATH or in SPECTRA8_ZLI;
+                                 columns without one use the generic graph)
   <outputBase>_spectra8_auto.root    spectra8 filters + Auto codec race (see --auto-min-gain,
                                  --auto-max-level, --auto-codecs)
   When --level is left at 5, extra Crystal/learned variants at 7 and 9 are also emitted.
@@ -1153,6 +1159,11 @@ std::vector<Variant> MakeVariants(const RunOptions &runOpts)
    variants.push_back({"spectra8_laser5", "_spectra8_laser" + lv, spectra8Opts, true, true, kSpectra8CodecLaser, false});
    // Grating has no levels (the model does not search); the RNTuple level is ignored.
    variants.push_back({"spectra8_grating", "_spectra8_grating", spectra8Opts, true, true, kSpectra8CodecGrating, false});
+   // OpenZL is an optional spectra8 backend. The learned variant trains one compressor per column.
+   variants.push_back(
+      {"spectra8_openzl5", "_spectra8_openzl" + lv, spectra8Opts, true, true, kSpectra8CodecOpenZl, true});
+   variants.push_back({"spectra8_openzl_learned5", "_spectra8_openzl_learned" + lv, learnedOpts5, true, true,
+                       kSpectra8CodecOpenZl, true, false, true});
    variants.push_back({"spectra8_auto", "_spectra8_auto", spectra8Opts, true, true, kSpectra8CodecAuto, false});
 #endif
 
@@ -1285,6 +1296,12 @@ std::optional<VariantResult> ImportVariant(const std::string &inputFile, const s
                    << FormatPct(100.0 * static_cast<double>(stats.crystal_profile_escapes) /
                                 static_cast<double>(total))
                    << ")\n";
+      }
+      if (const auto total = stats.openzl_model_pages + stats.openzl_model_fallbacks; total > 0) {
+         std::cout << "  OpenZL trained pages: " << stats.openzl_model_pages << " coded with the column compressor, "
+                   << stats.openzl_model_fallbacks << " fell back to the generic graph\n";
+      } else if (variant.fLearnedProfiles && variant.fSpectra8Codec == kSpectra8CodecOpenZl) {
+         std::cout << "  OpenZL trained pages: none (no column was trained; is `zli` available?)\n";
       }
    }
 #endif

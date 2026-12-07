@@ -30,10 +30,11 @@ enum {
    kSpectra8CodecFlash = 9,    ///< Byte-aligned LZ without an entropy stage (ingestion tier)
    kSpectra8CodecLaser = 10,   ///< LZMA2-class binary compressor with a decoupled range decoder
    kSpectra8CodecGrating = 11, ///< Order-0 integer rANS over 1/2/4/8-byte symbols; has no levels
-   kSpectra8CodecCount = 12,
+   kSpectra8CodecOpenZl = 12,  ///< Native OpenZL frames (if linked); comparison codec
+   kSpectra8CodecCount = 13,
 };
 
-/// Bit in an Auto codec mask: `1u << kSpectra8Codec*`. Auto, Oracle, Flash and Grating are not raceable.
+/// Bit in an Auto codec mask: `1u << kSpectra8Codec*`. Auto, Oracle, Flash, Grating and OpenZL are not raceable.
 #define kSpectra8CodecBit(c) (1u << (unsigned)(c))
 /// Default Auto race for ROOT / RNTuple: zstd | beam | crystal (fast decoders).
 #define kSpectra8AutoCodecsRoot \
@@ -57,7 +58,7 @@ void R__zipSpectra8(int cxlevel, int *srcsize, const char *src, int *tgtsize, ch
 void R__unzipSpectra8(int *srcsize, const unsigned char *src, int *tgtsize, unsigned char *tgt, int *irep);
 
 /// Select the spectra8 backend (Beam/Lz, Bwt, Zstd, Bzip3, Lzma, Auto, Mosaic,
-/// Oracle, Crystal, Flash, Laser, Grating). Defaults to Crystal.
+/// Oracle, Crystal, Flash, Laser, Grating, OpenZl). Defaults to Crystal.
 void R__SetSpectra8Codec(int codec);
 int R__GetSpectra8Codec(void);
 /// Returns 1 when the requested backend was linked into spectra8, else 0.
@@ -161,6 +162,32 @@ int R__Spectra8RegisterProfileModel(unsigned profileId, const void *modelBytes, 
 /// Returns 1 on success, 0 on failure.
 int R__Spectra8ExportProfileModel(unsigned profileId, void *outModel, size_t *outModelSize);
 
+/// Trained OpenZL compressor for `R__zipSpectra8` calls on this thread. 0 (default) uses the generic
+/// OpenZL graph. A non-zero id selects the compressor registered with `R__Spectra8OpenZlRegisterModel`
+/// and applies only while the codec is OpenZL. A trained compressor replaces the byte filters. A page
+/// it cannot shrink, or rejects, is compressed again with the generic graph and the configured filters.
+/// RNTuple sets this around each column page.
+void R__SetSpectra8CallOpenZlModel(unsigned id);
+unsigned R__GetSpectra8CallOpenZlModel(void);
+
+/// Train an OpenZL compressor on sample bytes of one numeric column. `width` is the element width in
+/// bytes (1, 2, 4 or 8) and `sampleSize` must be a multiple of it.
+/// If outModel is NULL, writes the required size to *outModelSize and returns 1.
+/// Returns 1 on success. Returns 0 when OpenZL is not linked, the sample is rejected, or the `zli`
+/// trainer is not found: training runs the `zli` binary named by the SPECTRA8_ZLI environment
+/// variable, or the first `zli` on PATH.
+int R__Spectra8OpenZlTrainModel(const void *sample, size_t sampleSize, int width, void *outModel, size_t *outModelSize);
+
+/// Register a serialized OpenZL compressor under a non-zero id. Returns 1 on success, 0 on failure.
+/// Only the writer needs the compressor: the pages are ordinary OpenZL frames.
+int R__Spectra8OpenZlRegisterModel(unsigned id, const void *modelBytes, size_t modelSize);
+
+/// Export a registered OpenZL compressor. Same size-query convention as the train call.
+int R__Spectra8OpenZlExportModel(unsigned id, void *outModel, size_t *outModelSize);
+
+/// Train and register in one call. Returns 1 on success, 0 on failure.
+int R__Spectra8OpenZlTrainAndRegister(unsigned id, const void *sample, size_t sampleSize, int width);
+
 /// Legacy convenience: enable BWT block mode. Disabling it returns to Crystal.
 void R__SetSpectra8Bwt(int enable);
 int R__GetSpectra8Bwt(void);
@@ -183,11 +210,14 @@ struct R__Spectra8CompressStatsSummary {
    /// Crystal blocks requested with a static profile: coded with it / escaped to a dynamic block
    unsigned long long crystal_profile_blocks;
    unsigned long long crystal_profile_escapes;
+   /// Pages requested with a trained OpenZL compressor: coded with it / compressed with the generic graph instead
+   unsigned long long openzl_model_pages;
+   unsigned long long openzl_model_fallbacks;
 };
 void R__GetSpectra8CompressStatsSummary(struct R__Spectra8CompressStatsSummary *out);
 
 /// Auto-mode winner histogram (indexed by kSpectra8Codec*; only populated for spectra8_auto runs).
-/// Slots for Auto and Oracle are unused: Auto is the racer, Oracle is not raced.
+/// Slots for Auto, Oracle, Flash, Grating and OpenZL are unused: Auto is the racer, the others are not raced.
 struct R__Spectra8AutoCodecStatsSummary {
    unsigned long long auto_selections;
    unsigned long long codec_hits[kSpectra8CodecCount];

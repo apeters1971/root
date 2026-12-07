@@ -601,6 +601,7 @@ std::vector<ZipVariant> AllVariants(int spectra8Level)
    v.push_back({"spectra8_flash", spectra8, true, kSpectra8CodecFlash, true, false});
    v.push_back({"spectra8_mosaic", spectra8, true, kSpectra8CodecMosaic, true, false});
    v.push_back({"spectra8_prism", spectra8, true, kSpectra8CodecBwt, true, false});
+   v.push_back({"spectra8_openzl", spectra8, true, kSpectra8CodecOpenZl, true, false});
    v.push_back({"spectra8_auto", spectra8, true, kSpectra8CodecAuto, true, false});
 #else
    (void)spectra8Level;

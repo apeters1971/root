@@ -105,6 +105,7 @@ When enabled, ROOT defines `R__HAS_SPECTRA8` in `RConfigure.h`.
 | `spectra8` | `OFF` | Enable Spectra8 compression support in Core |
 | `builtin_spectra8` | `OFF` | Build spectra8 inside ROOT (git clone or local tree) |
 | `SPECTRA8_SOURCE_DIR` | empty | Optional local checkout; skips git clone when set |
+| `SPECTRA8_OPENZL` | `AUTO` | With `builtin_spectra8`: link [OpenZL](https://github.com/facebook/openzl) into spectra8 (`AUTO` if its CMake package is found, `ON` to require it, `OFF`) |
 
 ## Using Spectra8 in RNTuple
 
@@ -147,10 +148,11 @@ They follow the same global pattern as `R__SetZipMode()` for the default codec.
 | `kSpectra8CodecFlash` (9) | Native Spectra8 Flash frames: byte-aligned LZ without an entropy stage (not raced by Auto) |
 | `kSpectra8CodecLaser` (10) | Native Spectra8 Laser frames: LZMA2-class range coder with a decoupled decoder |
 | `kSpectra8CodecGrating` (11) | Native Spectra8 Grating frames: order-0 integer rANS, no levels (not raced by Auto) |
+| `kSpectra8CodecOpenZl` (12) | Native OpenZL frames (if linked); comparison codec (not raced by Auto) |
 
 Query availability with `R__Spectra8CodecAvailable(codec)`. Beam, Bwt, Mosaic, Oracle,
 Crystal, Flash, Laser, Grating, and Auto are always available; optional backends (Zstd, Bzip3, Lzma) must
-be linked for them to participate in the Auto race. `R__SetSpectra8Bwt(1/0)` remains as
+be linked for them to participate in the Auto race. OpenZL is optional as well and is never raced. `R__SetSpectra8Bwt(1/0)` remains as
 a convenience alias for switching between Crystal and Bwt. Byte filters are on by
 default (`R__SetSpectra8Filters(1)`).
 
@@ -197,7 +199,7 @@ R__SetSpectra8AutoCodecs(kSpectra8CodecBit(kSpectra8CodecZstd) | kSpectra8CodecB
 
 | API | Default | Effect |
 |-----|---------|--------|
-| `R__SetSpectra8Codec(int)` | Beam | Select Beam / Bwt / Zstd / Bzip3 / Lzma / Auto / Mosaic / Oracle / Crystal / Flash / Laser / Grating |
+| `R__SetSpectra8Codec(int)` | Beam | Select Beam / Bwt / Zstd / Bzip3 / Lzma / Auto / Mosaic / Oracle / Crystal / Flash / Laser / Grating / OpenZl |
 | `R__SetSpectra8AutoMinGainPct(int)` | 1 | Auto only: min % gain to prefer a slower decoder |
 | `R__SetSpectra8AutoMaxLevel(int)` | off | Auto only: race each codec at max effort instead of level |
 | `R__SetSpectra8AutoCodecs(unsigned)` | `kSpectra8AutoCodecsRoot` | Auto only: bitmask of codecs to race (`kSpectra8CodecBit`) |
@@ -226,6 +228,8 @@ Getters: `R__GetSpectra8*()` for each setter above, plus `R__Spectra8CodecAvaila
 - **Grating**: order-0 integer rANS over 1/2/4/8-byte symbols with an escape for the tail;
   has no levels. Suited to peaked integer columns (counts, indices). Forced selection only.
 - **Zstd / Bzip3 / Lzma**: when you want native frames from those tools inside ROOT's LC wrapper.
+- **OpenZl**: to compare against OpenZL, either its generic graph behind the byte filters or one
+  compressor trained per column (see below). Forced selection only.
 - **Auto**: benchmark-style codec selection. By default it races the ROOT set
   (`kSpectra8AutoCodecsRoot`: Zstd, Beam, Crystal) and picks a decode-speed-aware winner
   (`R__SetSpectra8AutoMinGainPct`, default 1%). Use `R__SetSpectra8AutoCodecs(kSpectra8AutoCodecsAll)`
@@ -286,6 +290,55 @@ compression profiles:
   precomputed once during profile registration and cached in `StaticProfileHolder`.
   This delivers line-rate SIMD rANS decompression without per-page reconstruction overhead.
 
+### OpenZL and trained column compressors (`spectra8_openzl`, `spectra8_openzl_learned`)
+
+`kSpectra8CodecOpenZl` writes native OpenZL frames. It is available when spectra8 was built
+with OpenZL (`R__Spectra8CodecAvailable(kSpectra8CodecOpenZl)`); with `builtin_spectra8` that
+is the `SPECTRA8_OPENZL` option above. Without further settings a page goes through OpenZL's
+generic graph, behind the spectra8 byte filters when they are on. The level is the ROOT
+compression level.
+
+OpenZL can also train a compressor on sample data. With
+`RNTupleWriteOptions::SetEnableLearnedProfiles(true)` and the OpenZL codec, RNTuple trains
+one compressor per column:
+
+- The sample is collected the same way as for the learned Crystal profiles
+  (`SetLearnedProfileSampleSize()`, 256 KiB by default). Pages written before the sample is
+  complete use the generic graph.
+- Only columns whose pages are compressed as they are in memory are trained (plain 8, 16, 32
+  and 64-bit columns, so write with `SetEnableColumnEncoding(false)`). Split, bit and other
+  packed columns stay on the generic graph.
+- A trained compressor replaces the byte filters and ignores the compression level. A page
+  it cannot code is written with the generic graph instead.
+- Nothing is stored in the RNTuple metadata. A trained page is an ordinary OpenZL frame and
+  decodes without the compressor, so the reader needs no extra state and the header is not
+  changed. `R__Spectra8CompressStatsSummary::openzl_model_pages` and
+  `openzl_model_fallbacks` count the pages.
+
+Training runs the OpenZL command line tool `zli` (`zli train`) as a child process, once per
+column. It is taken from the `SPECTRA8_ZLI` environment variable or from `PATH`. If it is
+missing, RNTuple warns once and the columns use the generic graph. One training takes
+seconds, so the learned mode is meant for size studies and for files that are written once
+and read often.
+
+The same calls are available directly:
+
+```cpp
+#include "ZipSpectra8.h"
+
+R__SetSpectra8Codec(kSpectra8CodecOpenZl);
+// width = element size in bytes (1, 2, 4 or 8); id != 0
+if (R__Spectra8OpenZlTrainAndRegister(42, sample, sampleSize, 4)) {
+   R__SetSpectra8CallOpenZlModel(42);   // this thread, until set back to 0
+   // ... R__zipSpectra8 / RNTupleCompressor::Zip ...
+   R__SetSpectra8CallOpenZlModel(0);
+}
+```
+
+RNTuple takes its compressor ids from `0x80000000` upwards; use smaller ids for your own.
+
+A file with OpenZL pages can only be read by a ROOT whose spectra8 links OpenZL.
+
 Decompression does **not** need these flags; the inner frame type and filter path are
 restored automatically on read.
 
@@ -323,14 +376,17 @@ ROOT wraps each compressed block in the usual 9-byte header used by ZLIB/ZSTD/LZ
 'L' 'C' <version> | 3-byte compressed size | 3-byte uncompressed size | Spectra8 frame
 ```
 
-The inner payload is a standard spectra8 frame (magic `LHC4`).
+The inner payload is a standard spectra8 frame (magic `LHC4`), or the frame of the selected
+external backend (zstd, bzip3, xz, OpenZL), wrapped in an `L4EF` frame when byte filters apply.
 
 ## Tests
 
 With `-Dtesting=ON`, the following cover Spectra8 when `spectra8` is enabled:
 
 - `core/zip/test/ZipTest.cxx` — buffer-size sweep for `kSpectra8`
-- `tree/ntuple/test/ntuple_zip.cxx` — round-trip, filters, BWT, Mosaic/Crystal/Oracle, Auto, and Auto codec mask
+- `tree/ntuple/test/ntuple_zip.cxx` — round-trip, filters, BWT, Mosaic/Crystal/Oracle, Auto, and Auto codec mask;
+  OpenZL round-trip, trained compressor and learned write (skipped when OpenZL is not linked; the
+  trained-compressor checks need `zli`)
 
 ## Layout
 

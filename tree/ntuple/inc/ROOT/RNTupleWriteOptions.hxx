@@ -232,6 +232,9 @@ protected:
    bool fEnablePageChecksums = true;
    bool fEnableSamePageMerging = true;
    bool fEnableColumnEncoding = true;
+   /// Train a compression model per column from the first data of the column. With the Spectra8 Crystal codec, the
+   /// model is a profile stored in the header. With the Spectra8 OpenZL codec, it is a compressor that stays with
+   /// the writer; training it needs the OpenZL `zli` tool.
    bool fEnableLearnedProfiles = false;
    /// Uncompressed bytes of a column collected before its learned profile is trained. Pages written before the
    /// sample is complete use the per-page (dynamic) Crystal model.

@@ -61,6 +61,11 @@ static thread_local int R__Spectra8CallFilterFallback = -1;
 static thread_local unsigned long long R__Spectra8CallFilterMask = 0;
 // -1: this thread follows R__Spectra8Codec.
 static thread_local int R__Spectra8CallCodec = -1;
+// 0: OpenZL zip calls on this thread use the generic graph. Any other value is a registered compressor.
+static thread_local unsigned R__Spectra8CallOpenZlModel = 0;
+// Pages requested with a trained OpenZL compressor since the last statistics reset.
+static std::atomic<unsigned long long> R__Spectra8OpenZlModelPages{0};
+static std::atomic<unsigned long long> R__Spectra8OpenZlModelFallbacks{0};
 static int R__Spectra8LastCxLevel = -1;
 
 namespace {
@@ -82,6 +87,7 @@ const char *CodecName(int codec)
    case kSpectra8CodecFlash: return "flash";
    case kSpectra8CodecLaser: return "laser";
    case kSpectra8CodecGrating: return "grating";
+   case kSpectra8CodecOpenZl: return "openzl";
    default: return "beam";
    }
 }
@@ -183,6 +189,7 @@ static spectra8::Codec ToSpectra8Codec(int codec)
    case kSpectra8CodecFlash: return spectra8::Codec::Flash;
    case kSpectra8CodecLaser: return spectra8::Codec::Laser;
    case kSpectra8CodecGrating: return spectra8::Codec::Grating;
+   case kSpectra8CodecOpenZl: return spectra8::Codec::OpenZl;
    default: return spectra8::Codec::Beam;
    }
 }
@@ -396,6 +403,37 @@ extern "C" int R__Spectra8ExportProfileModel(unsigned profileId, void *outModel,
    return spectra8_export_profile_model(profileId, outModel, outModelSize);
 }
 
+extern "C" void R__SetSpectra8CallOpenZlModel(unsigned id)
+{
+   R__Spectra8CallOpenZlModel = id;
+}
+
+extern "C" unsigned R__GetSpectra8CallOpenZlModel(void)
+{
+   return R__Spectra8CallOpenZlModel;
+}
+
+extern "C" int
+R__Spectra8OpenZlTrainModel(const void *sample, size_t sampleSize, int width, void *outModel, size_t *outModelSize)
+{
+   return spectra8_openzl_train_model(sample, sampleSize, width, outModel, outModelSize);
+}
+
+extern "C" int R__Spectra8OpenZlRegisterModel(unsigned id, const void *modelBytes, size_t modelSize)
+{
+   return spectra8_openzl_register_model(id, modelBytes, modelSize);
+}
+
+extern "C" int R__Spectra8OpenZlExportModel(unsigned id, void *outModel, size_t *outModelSize)
+{
+   return spectra8_openzl_export_model(id, outModel, outModelSize);
+}
+
+extern "C" int R__Spectra8OpenZlTrainAndRegister(unsigned id, const void *sample, size_t sampleSize, int width)
+{
+   return spectra8_openzl_train_and_register(id, sample, sampleSize, width);
+}
+
 extern "C" void R__SetSpectra8Bwt(int enable)
 {
    if (enable)
@@ -435,6 +473,11 @@ static spectra8::CompressParams MakeSpectra8CompressParams(int cxlevel)
    } else {
       params.profile_id = R__Spectra8ProfileId;
    }
+   // A trained OpenZL compressor carries its own transforms; spectra8 rejects it together with the byte filters.
+   if (params.codec == spectra8::Codec::OpenZl && R__Spectra8CallOpenZlModel != 0) {
+      params.openzl_model_id = R__Spectra8CallOpenZlModel;
+      params.filters = false;
+   }
    return params;
 }
 
@@ -457,18 +500,32 @@ void R__zipSpectra8(int cxlevel, int *srcsize, const char *src, int *tgtsize, ch
    // so this worker matches the column (or the process-wide override).
    spectra8::set_thread_profile(static_cast<spectra8::Profile>(EffectiveSpectra8Profile()));
 
-   const auto params = MakeSpectra8CompressParams(cxlevel);
+   auto params = MakeSpectra8CompressParams(cxlevel);
    if (R__unlikely(!spectra8::codec_available(params.codec))) {
       std::cerr << "Error in zip Spectra8: requested codec is not available in this build" << std::endl;
       DumpZipFailure(cxlevel, *srcsize, src, "requested codec is not available in this build");
       return;
    }
 
-   const auto result = spectra8::compress(
-      std::span<const std::byte>(reinterpret_cast<const std::byte *>(src), static_cast<size_t>(*srcsize)),
-      std::span<std::byte>(reinterpret_cast<std::byte *>(&tgt[kHeaderSize]),
-                           static_cast<size_t>(*tgtsize - kHeaderSize)),
-      params);
+   const std::span<const std::byte> source(reinterpret_cast<const std::byte *>(src), static_cast<size_t>(*srcsize));
+   const std::span<std::byte> target(reinterpret_cast<std::byte *>(&tgt[kHeaderSize]),
+                                     static_cast<size_t>(*tgtsize - kHeaderSize));
+   auto result = spectra8::compress(source, target, params);
+
+   if (params.openzl_model_id != 0) {
+      if (result.ok()) {
+         R__Spectra8OpenZlModelPages.fetch_add(1, std::memory_order_relaxed);
+      } else {
+         // The trained compressor did not fit the page into the target or rejected it (for instance an
+         // unregistered id). The generic graph with the configured byte filters gets the page instead.
+         R__Spectra8OpenZlModelFallbacks.fetch_add(1, std::memory_order_relaxed);
+         const unsigned model = R__Spectra8CallOpenZlModel;
+         R__Spectra8CallOpenZlModel = 0;
+         params = MakeSpectra8CompressParams(cxlevel);
+         R__Spectra8CallOpenZlModel = model;
+         result = spectra8::compress(source, target, params);
+      }
+   }
 
    if (R__unlikely(!result.ok())) {
       const std::string msg(spectra8::status_message(result.status));
@@ -557,6 +614,8 @@ void R__unzipSpectra8(int *srcsize, const unsigned char *src, int *tgtsize, unsi
 extern "C" void R__ResetSpectra8CompressStats(void)
 {
    spectra8::reset_compress_stats();
+   R__Spectra8OpenZlModelPages.store(0, std::memory_order_relaxed);
+   R__Spectra8OpenZlModelFallbacks.store(0, std::memory_order_relaxed);
 }
 
 extern "C" void R__PrintSpectra8CompressStats(void)
@@ -580,6 +639,8 @@ extern "C" void R__GetSpectra8CompressStatsSummary(R__Spectra8CompressStatsSumma
    out->plain_pages = stats.plain_pages;
    out->crystal_profile_blocks = stats.crystal_profile_blocks;
    out->crystal_profile_escapes = stats.crystal_profile_escapes;
+   out->openzl_model_pages = R__Spectra8OpenZlModelPages.load(std::memory_order_relaxed);
+   out->openzl_model_fallbacks = R__Spectra8OpenZlModelFallbacks.load(std::memory_order_relaxed);
 }
 
 extern "C" void R__GetSpectra8AutoCodecStatsSummary(R__Spectra8AutoCodecStatsSummary *out)
