@@ -95,6 +95,27 @@ protected:
 public:
    RPageSinkMock(const ROOT::RNTupleWriteOptions &options) : RPageSink("test", options) {}
 };
+
+/// An RPagePersistentSink that discards the data and counts how often the header is written
+class RPagePersistentSinkMock : public ROOT::Internal::RPagePersistentSink {
+public:
+   std::size_t fNCommitHeader = 0;
+
+protected:
+   RNTupleLocator CommitSealedPageImpl(ROOT::DescriptorId_t, const ROOT::Internal::RSealedPage &) final { return {}; }
+   std::uint64_t StageClusterImpl() final { return 0; }
+   void CommitHeaderImpl(const unsigned char *, std::uint32_t) final { fNCommitHeader++; }
+   RNTupleLocator CommitClusterGroupImpl(unsigned char *, std::uint32_t) final { return {}; }
+   ROOT::Internal::RNTupleLink CommitDatasetImpl(unsigned char *, std::uint32_t) final { return {}; }
+
+   std::unique_ptr<RPageSink> CloneAsHidden(std::string_view, const ROOT::RNTupleWriteOptions &) const final
+   {
+      throw ROOT::RException(R__FAIL("cannot clone sink"));
+   }
+
+public:
+   RPagePersistentSinkMock(const ROOT::RNTupleWriteOptions &options) : RPagePersistentSink("test", options) {}
+};
 } // namespace
 
 TEST(RNTuple, Basics)
@@ -1375,6 +1396,57 @@ TEST(RPageSink, AddColumnRepresentationWithData)
    const auto &col2 = desc.GetColumnDescriptor(1);
    EXPECT_EQ(col1.GetType(), ROOT::ENTupleColumnType::kInt32);
    EXPECT_EQ(col2.GetType(), ROOT::ENTupleColumnType::kSplitInt32);
+}
+
+TEST(RPageSink, InitFromDescriptorHeader)
+{
+   FileRaii fileGuard("test_ntuple_page_sink_init_from_desc.root");
+   {
+      auto model = RNTupleModel::Create();
+      *model->MakeField<float>("pt") = 1.0;
+      auto writer = RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+      writer->Fill();
+   }
+
+   auto source = RPageSource::Create("ntpl", fileGuard.GetPath());
+   source->Attach(RNTupleSerializer::EDescriptorDeserializeMode::kForWriting);
+   source->LoadAllPageLists();
+   auto desc = source->GetSharedDescriptorGuard();
+
+   // The header is written exactly once, whichever of the commit calls triggers it.
+   {
+      RPagePersistentSinkMock sink{RNTupleWriteOptions()};
+      auto model = sink.InitFromDescriptor(desc.GetConstRef(), false /* copyClusters */);
+      EXPECT_EQ(1u, sink.fNCommitHeader);
+      sink.CommitCluster(1);
+      sink.CommitClusterGroup();
+      sink.CommitDataset();
+      EXPECT_EQ(1u, sink.fNCommitHeader);
+   }
+
+   // With learned profiles, the header is deferred to the first cluster because it stores the trained models.
+   RNTupleWriteOptions learnedOptions;
+   learnedOptions.SetEnableLearnedProfiles(true);
+   {
+      RPagePersistentSinkMock sink{learnedOptions};
+      auto model = sink.InitFromDescriptor(desc.GetConstRef(), false /* copyClusters */);
+      EXPECT_EQ(0u, sink.fNCommitHeader);
+      sink.CommitCluster(1);
+      EXPECT_EQ(1u, sink.fNCommitHeader);
+      sink.CommitClusterGroup();
+      sink.CommitDataset();
+      EXPECT_EQ(1u, sink.fNCommitHeader);
+   }
+
+   // The page list of copied clusters can be committed without a new cluster; it needs the header to be written.
+   {
+      RPagePersistentSinkMock sink{learnedOptions};
+      auto model = sink.InitFromDescriptor(desc.GetConstRef(), true /* copyClusters */);
+      EXPECT_EQ(1u, sink.fNCommitHeader);
+      sink.CommitClusterGroup();
+      sink.CommitDataset();
+      EXPECT_EQ(1u, sink.fNCommitHeader);
+   }
 }
 
 TEST(RPageSource, MetadataMode)

@@ -1777,13 +1777,16 @@ ROOT::Internal::RPagePersistentSink::InitFromDescriptor(const ROOT::RNTupleDescr
       }
    }
 
-   // Serialize header and init from it
-   fSerializationContext = RNTupleSerializer::SerializeHeader(nullptr, descriptor).Unwrap();
-   auto buffer = MakeUninitArray<unsigned char>(fSerializationContext.GetHeaderSize());
-   fSerializationContext = RNTupleSerializer::SerializeHeader(buffer.get(), descriptor).Unwrap();
-   CommitHeaderImpl(buffer.get(), fSerializationContext.GetHeaderSize());
-
-   fDescriptorBuilder.BeginHeaderExtension();
+   // The models of learned profiles are serialized with the header. If this sink can train them (see
+   // EnsureColumnProfile()), the header is committed with the first cluster, as in CommitHeader(). Copied clusters
+   // are the exception: their page list can be committed before any new cluster, and it needs the header's
+   // serialization context.
+   bool trainsProfiles = GetWriteOptions().GetEnableLearnedProfiles();
+#ifdef R__HAS_SPECTRA8
+   trainsProfiles = trainsProfiles || (R__GetSpectra8Profile() == kSpectra8ProfileCustom);
+#endif
+   if (!trainsProfiles || copyClusters)
+      EnsureHeaderCommitted();
 
    // mark this sink as initialized
    fIsInitialized = true;
