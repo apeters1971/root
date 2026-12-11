@@ -158,6 +158,8 @@ else()
     BUILD_BYPRODUCTS ${ROOT_SPECTRA8_LIBRARY}
     TIMEOUT 600
   )
+  # Listed so that the clone is reported at the end of the configuration, and refused with forbid_downloads=ON.
+  set_property(GLOBAL APPEND PROPERTY ROOT_EXTERNAL_PROJECTS BUILTIN_SPECTRA8)
 
   # Copy public headers after the git clone, before the nested configure/build.
   ExternalProject_Add_Step(BUILTIN_SPECTRA8 stage-headers

@@ -37,7 +37,9 @@ cmake --build /path/to/root-build -j
 ```
 
 The repository and commit are pinned in `builtins/spectra8/CMakeLists.txt`
-(`ROOT_SPECTRA8_GIT_TAG`), currently GitHub `main`.
+(`ROOT_SPECTRA8_GIT_TAG`), currently GitHub `main`. The clone is listed with the other
+downloads at the end of the configuration; with `-Dforbid_downloads=ON` the configuration
+stops there, and Option B is the way to build without network access.
 
 ### Option B: built-in copy (local checkout)
 
